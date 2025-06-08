@@ -1,0 +1,282 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u101))
+(define-constant ERR_PROPOSAL_EXPIRED (err u102))
+(define-constant ERR_PROPOSAL_NOT_ACTIVE (err u103))
+(define-constant ERR_ALREADY_VOTED (err u104))
+(define-constant ERR_INSUFFICIENT_VOTES (err u105))
+(define-constant ERR_ARTICLE_NOT_FOUND (err u106))
+(define-constant ERR_INVALID_VOTING_PERIOD (err u107))
+
+(define-data-var next-proposal-id uint u1)
+(define-data-var next-article-id uint u1)
+(define-data-var min-votes-required uint u3)
+(define-data-var voting-period uint u1440)
+
+(define-map constitution-articles
+  { article-id: uint }
+  {
+    title: (string-ascii 100),
+    content: (string-ascii 500),
+    created-at: uint,
+    created-by: principal,
+    active: bool
+  }
+)
+
+(define-map dao-members
+  { member: principal }
+  {
+    joined-at: uint,
+    voting-power: uint,
+    active: bool
+  }
+)
+
+(define-map proposals
+  { proposal-id: uint }
+  {
+    proposer: principal,
+    proposal-type: (string-ascii 20),
+    target-article-id: (optional uint),
+    new-title: (optional (string-ascii 100)),
+    new-content: (optional (string-ascii 500)),
+    votes-for: uint,
+    votes-against: uint,
+    created-at: uint,
+    expires-at: uint,
+    executed: bool,
+    active: bool
+  }
+)
+
+(define-map proposal-votes
+  { proposal-id: uint, voter: principal }
+  {
+    vote: bool,
+    voting-power: uint,
+    voted-at: uint
+  }
+)
+
+(define-public (join-dao)
+  (let ((member-data (map-get? dao-members { member: tx-sender })))
+    (if (is-some member-data)
+      (ok false)
+      (begin
+        (map-set dao-members
+          { member: tx-sender }
+          {
+            joined-at: stacks-block-height,
+            voting-power: u1,
+            active: true
+          }
+        )
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-public (add-constitution-article (title (string-ascii 100)) (content (string-ascii 500)))
+  (let ((article-id (var-get next-article-id)))
+    (asserts! (is-dao-member tx-sender) ERR_NOT_AUTHORIZED)
+    (map-set constitution-articles
+      { article-id: article-id }
+      {
+        title: title,
+        content: content,
+        created-at: stacks-block-height,
+        created-by: tx-sender,
+        active: true
+      }
+    )
+    (var-set next-article-id (+ article-id u1))
+    (ok article-id)
+  )
+)
+
+(define-public (propose-amendment (target-article-id uint) (new-title (string-ascii 100)) (new-content (string-ascii 500)))
+  (let ((proposal-id (var-get next-proposal-id))
+        (expires-at (+ stacks-block-height (var-get voting-period))))
+    (asserts! (is-dao-member tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (is-some (map-get? constitution-articles { article-id: target-article-id })) ERR_ARTICLE_NOT_FOUND)
+    (map-set proposals
+      { proposal-id: proposal-id }
+      {
+        proposer: tx-sender,
+        proposal-type: "amendment",
+        target-article-id: (some target-article-id),
+        new-title: (some new-title),
+        new-content: (some new-content),
+        votes-for: u0,
+        votes-against: u0,
+        created-at: stacks-block-height,
+        expires-at: expires-at,
+        executed: false,
+        active: true
+      }
+    )
+    (var-set next-proposal-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (propose-new-article (title (string-ascii 100)) (content (string-ascii 500)))
+  (let ((proposal-id (var-get next-proposal-id))
+        (expires-at (+ stacks-block-height (var-get voting-period))))
+    (asserts! (is-dao-member tx-sender) ERR_NOT_AUTHORIZED)
+    (map-set proposals
+      { proposal-id: proposal-id }
+      {
+        proposer: tx-sender,
+        proposal-type: "new-article",
+        target-article-id: none,
+        new-title: (some title),
+        new-content: (some content),
+        votes-for: u0,
+        votes-against: u0,
+        created-at: stacks-block-height,
+        expires-at: expires-at,
+        executed: false,
+        active: true
+      }
+    )
+    (var-set next-proposal-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (vote-for bool))
+  (let ((proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+        (member-data (unwrap! (map-get? dao-members { member: tx-sender }) ERR_NOT_AUTHORIZED))
+        (voting-power (get voting-power member-data)))
+    (asserts! (get active proposal) ERR_PROPOSAL_NOT_ACTIVE)
+    (asserts! (<= stacks-block-height (get expires-at proposal)) ERR_PROPOSAL_EXPIRED)
+    (asserts! (is-none (map-get? proposal-votes { proposal-id: proposal-id, voter: tx-sender })) ERR_ALREADY_VOTED)
+    (map-set proposal-votes
+      { proposal-id: proposal-id, voter: tx-sender }
+      {
+        vote: vote-for,
+        voting-power: voting-power,
+        voted-at: stacks-block-height
+      }
+    )
+    (if vote-for
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal { votes-for: (+ (get votes-for proposal) voting-power) })
+      )
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal { votes-against: (+ (get votes-against proposal) voting-power) })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+  (let ((proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND)))
+    (asserts! (get active proposal) ERR_PROPOSAL_NOT_ACTIVE)
+    (asserts! (not (get executed proposal)) ERR_PROPOSAL_NOT_ACTIVE)
+    (asserts! (>= (get votes-for proposal) (var-get min-votes-required)) ERR_INSUFFICIENT_VOTES)
+    (asserts! (> (get votes-for proposal) (get votes-against proposal)) ERR_INSUFFICIENT_VOTES)
+    (if (is-eq (get proposal-type proposal) "amendment")
+      (execute-amendment proposal)
+      (execute-new-article proposal)
+    )
+    (map-set proposals
+      { proposal-id: proposal-id }
+      (merge proposal { executed: true, active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-private (execute-amendment (proposal { proposer: principal, proposal-type: (string-ascii 20), target-article-id: (optional uint), new-title: (optional (string-ascii 100)), new-content: (optional (string-ascii 500)), votes-for: uint, votes-against: uint, created-at: uint, expires-at: uint, executed: bool, active: bool }))
+  (let ((target-id (unwrap-panic (get target-article-id proposal)))
+        (article (unwrap-panic (map-get? constitution-articles { article-id: target-id }))))
+    (map-set constitution-articles
+      { article-id: target-id }
+      {
+        title: (unwrap-panic (get new-title proposal)),
+        content: (unwrap-panic (get new-content proposal)),
+        created-at: (get created-at article),
+        created-by: (get created-by article),
+        active: true
+      }
+    )
+    true
+  )
+)
+
+(define-private (execute-new-article (proposal { proposer: principal, proposal-type: (string-ascii 20), target-article-id: (optional uint), new-title: (optional (string-ascii 100)), new-content: (optional (string-ascii 500)), votes-for: uint, votes-against: uint, created-at: uint, expires-at: uint, executed: bool, active: bool }))
+  (let ((article-id (var-get next-article-id)))
+    (map-set constitution-articles
+      { article-id: article-id }
+      {
+        title: (unwrap-panic (get new-title proposal)),
+        content: (unwrap-panic (get new-content proposal)),
+        created-at: stacks-block-height,
+        created-by: (get proposer proposal),
+        active: true
+      }
+    )
+    (var-set next-article-id (+ article-id u1))
+    true
+  )
+)
+
+(define-public (update-voting-parameters (new-min-votes uint) (new-voting-period uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> new-voting-period u0) ERR_INVALID_VOTING_PERIOD)
+    (var-set min-votes-required new-min-votes)
+    (var-set voting-period new-voting-period)
+    (ok true)
+  )
+)
+
+(define-public (update-member-voting-power (member principal) (new-power uint))
+  (let ((member-data (unwrap! (map-get? dao-members { member: member }) ERR_NOT_AUTHORIZED)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (map-set dao-members
+      { member: member }
+      (merge member-data { voting-power: new-power })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-constitution-article (article-id uint))
+  (map-get? constitution-articles { article-id: article-id })
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (map-get? proposals { proposal-id: proposal-id })
+)
+
+(define-read-only (get-member-info (member principal))
+  (map-get? dao-members { member: member })
+)
+
+(define-read-only (get-vote (proposal-id uint) (voter principal))
+  (map-get? proposal-votes { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (is-dao-member (member principal))
+  (match (map-get? dao-members { member: member })
+    member-data (get active member-data)
+    false
+  )
+)
+
+(define-read-only (get-voting-parameters)
+  {
+    min-votes-required: (var-get min-votes-required),
+    voting-period: (var-get voting-period),
+    next-proposal-id: (var-get next-proposal-id),
+    next-article-id: (var-get next-article-id)
+  }
+)
