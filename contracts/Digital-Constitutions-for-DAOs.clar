@@ -7,6 +7,9 @@
 (define-constant ERR_INSUFFICIENT_VOTES (err u105))
 (define-constant ERR_ARTICLE_NOT_FOUND (err u106))
 (define-constant ERR_INVALID_VOTING_PERIOD (err u107))
+(define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u200))
+(define-constant ERR_DELEGATE_NOT_MEMBER (err u201))
+(define-constant ERR_NO_DELEGATION_FOUND (err u202))
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-article-id uint u1)
@@ -279,4 +282,76 @@
     next-proposal-id: (var-get next-proposal-id),
     next-article-id: (var-get next-article-id)
   }
+)
+
+
+
+(define-map member-delegations
+  { delegator: principal }
+  { delegate: principal, delegated-at: uint }
+)
+
+(define-map delegation-power
+  { delegate: principal }
+  { total-delegated-power: uint }
+)
+
+(define-public (delegate-voting-power (delegate principal))
+  (let ((delegator-data (unwrap! (map-get? dao-members { member: tx-sender }) ERR_NOT_AUTHORIZED))
+        (delegate-data (unwrap! (map-get? dao-members { member: delegate }) ERR_DELEGATE_NOT_MEMBER))
+        (delegator-power (get voting-power delegator-data))
+        (current-delegation-power (default-to { total-delegated-power: u0 } 
+          (map-get? delegation-power { delegate: delegate }))))
+    (asserts! (not (is-eq tx-sender delegate)) ERR_CANNOT_DELEGATE_TO_SELF)
+    (asserts! (get active delegate-data) ERR_DELEGATE_NOT_MEMBER)
+    (match (map-get? member-delegations { delegator: tx-sender })
+      existing-delegation 
+        (let ((old-delegate (get delegate existing-delegation))
+              (old-delegate-power (default-to { total-delegated-power: u0 }
+                (map-get? delegation-power { delegate: old-delegate }))))
+          (map-set delegation-power 
+            { delegate: old-delegate }
+            { total-delegated-power: (- (get total-delegated-power old-delegate-power) delegator-power) })
+          true)
+      true)
+    (map-set member-delegations
+      { delegator: tx-sender }
+      { delegate: delegate, delegated-at: stacks-block-height })
+    (map-set delegation-power
+      { delegate: delegate }
+      { total-delegated-power: (+ (get total-delegated-power current-delegation-power) delegator-power) })
+    (ok true)
+  )
+)
+
+(define-public (undelegate-voting-power)
+  (let ((delegation (unwrap! (map-get? member-delegations { delegator: tx-sender }) ERR_NO_DELEGATION_FOUND))
+        (delegate (get delegate delegation))
+        (delegator-data (unwrap! (map-get? dao-members { member: tx-sender }) ERR_NOT_AUTHORIZED))
+        (delegator-power (get voting-power delegator-data))
+        (delegate-power (default-to { total-delegated-power: u0 }
+          (map-get? delegation-power { delegate: delegate }))))
+    (map-delete member-delegations { delegator: tx-sender })
+    (map-set delegation-power
+      { delegate: delegate }
+      { total-delegated-power: (- (get total-delegated-power delegate-power) delegator-power) })
+    (ok true)
+  )
+)
+
+(define-read-only (get-delegation (delegator principal))
+  (map-get? member-delegations { delegator: delegator })
+)
+
+(define-read-only (get-total-delegated-power (delegate principal))
+  (default-to u0 (get total-delegated-power 
+    (map-get? delegation-power { delegate: delegate })))
+)
+
+(define-read-only (get-effective-voting-power (member principal))
+  (let ((member-data (map-get? dao-members { member: member })))
+    (match member-data
+      data (+ (get voting-power data) (get-total-delegated-power member))
+      u0)
+  )
 )
