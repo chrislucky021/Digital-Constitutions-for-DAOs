@@ -11,6 +11,15 @@
 (define-constant ERR_DELEGATE_NOT_MEMBER (err u201))
 (define-constant ERR_NO_DELEGATION_FOUND (err u202))
 
+(define-constant ERR_PROPOSAL_ALREADY_EXPIRED (err u108))
+(define-constant ERR_EXTENSION_LIMIT_REACHED (err u109))
+(define-constant ERR_CLEANUP_REWARD_INSUFFICIENT (err u110))
+
+(define-data-var cleanup-reward uint u50)
+(define-data-var max-proposal-extensions uint u2)
+(define-data-var extension-period uint u720)
+
+
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-article-id uint u1)
 (define-data-var min-votes-required uint u3)
@@ -354,4 +363,85 @@
       data (+ (get voting-power data) (get-total-delegated-power member))
       u0)
   )
+)
+
+(define-map proposal-extensions
+  { proposal-id: uint }
+  { extensions-used: uint, last-extended-at: uint }
+)
+
+(define-map cleanup-stats
+  { cleaner: principal }
+  { total-cleanups: uint, last-cleanup-at: uint }
+)
+
+(define-public (cleanup-expired-proposal (proposal-id uint))
+  (let ((proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+        (cleaner-stats (default-to { total-cleanups: u0, last-cleanup-at: u0 }
+          (map-get? cleanup-stats { cleaner: tx-sender }))))
+    (asserts! (is-dao-member tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (> stacks-block-height (get expires-at proposal)) ERR_PROPOSAL_NOT_ACTIVE)
+    (asserts! (get active proposal) ERR_PROPOSAL_NOT_ACTIVE)
+    (asserts! (not (get executed proposal)) ERR_PROPOSAL_NOT_ACTIVE)
+    (map-set proposals
+      { proposal-id: proposal-id }
+      (merge proposal { active: false })
+    )
+    (map-set cleanup-stats
+      { cleaner: tx-sender }
+      { 
+        total-cleanups: (+ (get total-cleanups cleaner-stats) u1),
+        last-cleanup-at: stacks-block-height 
+      })
+    (ok (var-get cleanup-reward))
+  )
+)
+
+(define-public (extend-proposal (proposal-id uint))
+  (let ((proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+        (extensions (default-to { extensions-used: u0, last-extended-at: u0 }
+          (map-get? proposal-extensions { proposal-id: proposal-id })))
+        (new-expires-at (+ (get expires-at proposal) (var-get extension-period))))
+    (asserts! (is-dao-member tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (get active proposal) ERR_PROPOSAL_NOT_ACTIVE)
+    (asserts! (<= stacks-block-height (get expires-at proposal)) ERR_PROPOSAL_ALREADY_EXPIRED)
+    (asserts! (< (get extensions-used extensions) (var-get max-proposal-extensions)) ERR_EXTENSION_LIMIT_REACHED)
+    (map-set proposals
+      { proposal-id: proposal-id }
+      (merge proposal { expires-at: new-expires-at })
+    )
+    (map-set proposal-extensions
+      { proposal-id: proposal-id }
+      {
+        extensions-used: (+ (get extensions-used extensions) u1),
+        last-extended-at: stacks-block-height
+      })
+    (ok new-expires-at)
+  )
+)
+
+(define-public (update-cleanup-parameters (new-reward uint) (new-max-extensions uint) (new-extension-period uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set cleanup-reward new-reward)
+    (var-set max-proposal-extensions new-max-extensions)
+    (var-set extension-period new-extension-period)
+    (ok true)
+  )
+)
+
+(define-read-only (get-cleanup-stats (cleaner principal))
+  (map-get? cleanup-stats { cleaner: cleaner })
+)
+
+(define-read-only (get-proposal-extensions (proposal-id uint))
+  (map-get? proposal-extensions { proposal-id: proposal-id })
+)
+
+(define-read-only (get-cleanup-parameters)
+  {
+    cleanup-reward: (var-get cleanup-reward),
+    max-proposal-extensions: (var-get max-proposal-extensions),
+    extension-period: (var-get extension-period)
+  }
 )
