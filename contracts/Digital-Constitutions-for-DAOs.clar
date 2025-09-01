@@ -15,6 +15,12 @@
 (define-constant ERR_EXTENSION_LIMIT_REACHED (err u109))
 (define-constant ERR_CLEANUP_REWARD_INSUFFICIENT (err u110))
 
+(define-constant ERR_REPUTATION_CALCULATION (err u300))
+(define-constant REPUTATION_DECAY_RATE u5)
+(define-constant PARTICIPATION_BONUS u10)
+(define-constant WINNING_VOTE_BONUS u15)
+(define-constant PROPOSAL_CREATION_BONUS u20)
+
 (define-data-var cleanup-reward uint u50)
 (define-data-var max-proposal-extensions uint u2)
 (define-data-var extension-period uint u720)
@@ -444,4 +450,100 @@
     max-proposal-extensions: (var-get max-proposal-extensions),
     extension-period: (var-get extension-period)
   }
+)
+
+(define-data-var reputation-update-period uint u1440)
+
+(define-map member-reputation
+  { member: principal }
+  {
+    base-reputation: uint,
+    last-updated: uint,
+    proposals-created: uint,
+    successful-votes: uint,
+    total-votes: uint
+  }
+)
+
+(define-map reputation-history
+  { member: principal, period: uint }
+  { reputation-score: uint, activity-count: uint }
+)
+
+(define-public (update-member-reputation (member principal))
+  (let ((member-data (unwrap! (map-get? dao-members { member: member }) ERR_NOT_AUTHORIZED))
+        (reputation-data (default-to 
+          { base-reputation: u100, last-updated: u0, proposals-created: u0, successful-votes: u0, total-votes: u0 }
+          (map-get? member-reputation { member: member })))
+        (blocks-since-update (- stacks-block-height (get last-updated reputation-data)))
+        (decay-amount (* (/ blocks-since-update (var-get reputation-update-period)) REPUTATION_DECAY_RATE))
+        (current-reputation (get base-reputation reputation-data))
+        (new-reputation (if (> current-reputation decay-amount) 
+          (- current-reputation decay-amount) u0)))
+    (asserts! (get active member-data) ERR_NOT_AUTHORIZED)
+    (map-set member-reputation
+      { member: member }
+      (merge reputation-data { 
+        base-reputation: new-reputation,
+        last-updated: stacks-block-height 
+      }))
+    (ok new-reputation)
+  )
+)
+
+(define-public (boost-reputation-for-proposal (member principal))
+  (let ((reputation-data (default-to 
+          { base-reputation: u100, last-updated: stacks-block-height, proposals-created: u0, successful-votes: u0, total-votes: u0 }
+          (map-get? member-reputation { member: member }))))
+    (asserts! (is-dao-member member) ERR_NOT_AUTHORIZED)
+    (map-set member-reputation
+      { member: member }
+      {
+        base-reputation: (+ (get base-reputation reputation-data) PROPOSAL_CREATION_BONUS),
+        last-updated: stacks-block-height,
+        proposals-created: (+ (get proposals-created reputation-data) u1),
+        successful-votes: (get successful-votes reputation-data),
+        total-votes: (get total-votes reputation-data)
+      })
+    (ok true)
+  )
+)
+
+(define-public (boost-reputation-for-winning-vote (member principal))
+  (let ((reputation-data (default-to 
+          { base-reputation: u100, last-updated: stacks-block-height, proposals-created: u0, successful-votes: u0, total-votes: u0 }
+          (map-get? member-reputation { member: member }))))
+    (asserts! (is-dao-member member) ERR_NOT_AUTHORIZED)
+    (map-set member-reputation
+      { member: member }
+      {
+        base-reputation: (+ (get base-reputation reputation-data) WINNING_VOTE_BONUS),
+        last-updated: stacks-block-height,
+        proposals-created: (get proposals-created reputation-data),
+        successful-votes: (+ (get successful-votes reputation-data) u1),
+        total-votes: (+ (get total-votes reputation-data) u1)
+      })
+    (ok true)
+  )
+)
+
+(define-read-only (get-reputation-based-voting-power (member principal))
+  (let ((member-data (map-get? dao-members { member: member }))
+        (reputation-data (map-get? member-reputation { member: member })))
+    (match member-data
+      data (match reputation-data
+        rep-data (+ (get voting-power data) (/ (get base-reputation rep-data) u50))
+        (get voting-power data))
+      u0)
+  )
+)
+
+(define-read-only (get-member-reputation (member principal))
+  (map-get? member-reputation { member: member })
+)
+
+(define-read-only (calculate-reputation-multiplier (reputation uint))
+  (if (>= reputation u200) u3
+    (if (>= reputation u150) u2
+      (if (>= reputation u100) u1 u0)))
 )
