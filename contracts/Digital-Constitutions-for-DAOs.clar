@@ -547,3 +547,73 @@
     (if (>= reputation u150) u2
       (if (>= reputation u100) u1 u0)))
 )
+
+
+(define-data-var next-snapshot-id uint u1)
+
+(define-map proposal-snapshots
+  { snapshot-id: uint }
+  {
+    proposal-id: uint,
+    proposer: principal,
+    proposal-type: (string-ascii 20),
+    votes-for: uint,
+    votes-against: uint,
+    snapshot-reason: (string-ascii 30),
+    snapshot-block: uint,
+    executed-status: bool
+  }
+)
+
+(define-map snapshot-metadata
+  { proposal-id: uint, snapshot-type: (string-ascii 30) }
+  { snapshot-id: uint, created-at: uint }
+)
+
+(define-public (create-proposal-snapshot 
+  (proposal-id uint) 
+  (snapshot-reason (string-ascii 30)))
+  (let ((proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) 
+          ERR_PROPOSAL_NOT_FOUND))
+        (snapshot-id (var-get next-snapshot-id)))
+    (asserts! (is-dao-member tx-sender) ERR_NOT_AUTHORIZED)
+    (map-set proposal-snapshots
+      { snapshot-id: snapshot-id }
+      {
+        proposal-id: proposal-id,
+        proposer: (get proposer proposal),
+        proposal-type: (get proposal-type proposal),
+        votes-for: (get votes-for proposal),
+        votes-against: (get votes-against proposal),
+        snapshot-reason: snapshot-reason,
+        snapshot-block: stacks-block-height,
+        executed-status: (get executed proposal)
+      })
+    (map-set snapshot-metadata
+      { proposal-id: proposal-id, snapshot-type: snapshot-reason }
+      { snapshot-id: snapshot-id, created-at: stacks-block-height })
+    (var-set next-snapshot-id (+ snapshot-id u1))
+    (ok snapshot-id)
+  )
+)
+
+(define-read-only (get-proposal-snapshot (snapshot-id uint))
+  (map-get? proposal-snapshots { snapshot-id: snapshot-id })
+)
+
+(define-read-only (get-snapshot-by-proposal-and-type 
+  (proposal-id uint) 
+  (snapshot-type (string-ascii 30)))
+  (match (map-get? snapshot-metadata 
+    { proposal-id: proposal-id, snapshot-type: snapshot-type })
+    metadata (map-get? proposal-snapshots 
+      { snapshot-id: (get snapshot-id metadata) })
+    none)
+)
+
+(define-read-only (get-all-snapshot-metadata 
+  (proposal-id uint) 
+  (snapshot-type (string-ascii 30)))
+  (map-get? snapshot-metadata 
+    { proposal-id: proposal-id, snapshot-type: snapshot-type })
+)
