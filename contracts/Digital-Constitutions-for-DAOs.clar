@@ -21,6 +21,12 @@
 (define-constant WINNING_VOTE_BONUS u15)
 (define-constant PROPOSAL_CREATION_BONUS u20)
 
+(define-constant ERR_SPONSOR_NOT_FOUND (err u400))
+(define-constant ERR_ALREADY_SPONSORED (err u401))
+(define-constant ERR_CANNOT_SPONSOR_OWN (err u402))
+(define-constant ERR_INSUFFICIENT_SPONSORS (err u403))
+(define-constant MIN_SPONSORS_REQUIRED u2)
+
 (define-data-var cleanup-reward uint u50)
 (define-data-var max-proposal-extensions uint u2)
 (define-data-var extension-period uint u720)
@@ -616,4 +622,97 @@
   (snapshot-type (string-ascii 30)))
   (map-get? snapshot-metadata 
     { proposal-id: proposal-id, snapshot-type: snapshot-type })
+)
+
+(define-map proposal-sponsors
+  { proposal-id: uint, sponsor: principal }
+  { sponsored-at: uint, voting-power: uint }
+)
+
+(define-map sponsor-counts
+  { proposal-id: uint }
+  { total-sponsors: uint, total-sponsor-power: uint }
+)
+
+(define-map member-sponsor-stats
+  { member: principal }
+  { total-sponsorships: uint, active-sponsorships: uint }
+)
+
+(define-public (sponsor-proposal (proposal-id uint))
+  (let ((proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+        (member-data (unwrap! (map-get? dao-members { member: tx-sender }) ERR_NOT_AUTHORIZED))
+        (voting-power (get voting-power member-data))
+        (sponsor-count (default-to { total-sponsors: u0, total-sponsor-power: u0 }
+          (map-get? sponsor-counts { proposal-id: proposal-id })))
+        (member-stats (default-to { total-sponsorships: u0, active-sponsorships: u0 }
+          (map-get? member-sponsor-stats { member: tx-sender }))))
+    (asserts! (is-eq (is-some (map-get? proposal-sponsors 
+      { proposal-id: proposal-id, sponsor: tx-sender })) false) ERR_ALREADY_SPONSORED)
+    (asserts! (not (is-eq tx-sender (get proposer proposal))) ERR_CANNOT_SPONSOR_OWN)
+    (asserts! (get active proposal) ERR_PROPOSAL_NOT_ACTIVE)
+    (map-set proposal-sponsors
+      { proposal-id: proposal-id, sponsor: tx-sender }
+      { sponsored-at: stacks-block-height, voting-power: voting-power })
+    (map-set sponsor-counts
+      { proposal-id: proposal-id }
+      { 
+        total-sponsors: (+ (get total-sponsors sponsor-count) u1),
+        total-sponsor-power: (+ (get total-sponsor-power sponsor-count) voting-power)
+      })
+    (map-set member-sponsor-stats
+      { member: tx-sender }
+      {
+        total-sponsorships: (+ (get total-sponsorships member-stats) u1),
+        active-sponsorships: (+ (get active-sponsorships member-stats) u1)
+      })
+    (ok true)
+  )
+)
+
+(define-public (withdraw-sponsorship (proposal-id uint))
+  (let ((sponsor-record (unwrap! (map-get? proposal-sponsors 
+          { proposal-id: proposal-id, sponsor: tx-sender }) ERR_SPONSOR_NOT_FOUND))
+        (voting-power (get voting-power sponsor-record))
+        (sponsor-count (unwrap! (map-get? sponsor-counts { proposal-id: proposal-id }) 
+          ERR_PROPOSAL_NOT_FOUND))
+        (member-stats (unwrap! (map-get? member-sponsor-stats { member: tx-sender })
+          ERR_NOT_AUTHORIZED)))
+    (map-delete proposal-sponsors { proposal-id: proposal-id, sponsor: tx-sender })
+    (map-set sponsor-counts
+      { proposal-id: proposal-id }
+      {
+        total-sponsors: (- (get total-sponsors sponsor-count) u1),
+        total-sponsor-power: (- (get total-sponsor-power sponsor-count) voting-power)
+      })
+    (map-set member-sponsor-stats
+      { member: tx-sender }
+      {
+        total-sponsorships: (get total-sponsorships member-stats),
+        active-sponsorships: (- (get active-sponsorships member-stats) u1)
+      })
+    (ok true)
+  )
+)
+
+(define-read-only (get-proposal-sponsors (proposal-id uint))
+  (map-get? sponsor-counts { proposal-id: proposal-id })
+)
+
+(define-read-only (get-sponsor-info (proposal-id uint) (sponsor principal))
+  (map-get? proposal-sponsors { proposal-id: proposal-id, sponsor: sponsor })
+)
+
+(define-read-only (get-member-sponsor-stats (member principal))
+  (map-get? member-sponsor-stats { member: member })
+)
+
+(define-read-only (is-proposal-sponsored (proposal-id uint) (sponsor principal))
+  (is-some (map-get? proposal-sponsors { proposal-id: proposal-id, sponsor: sponsor }))
+)
+
+(define-read-only (has-sufficient-sponsors (proposal-id uint))
+  (match (map-get? sponsor-counts { proposal-id: proposal-id })
+    count-data (>= (get total-sponsors count-data) MIN_SPONSORS_REQUIRED)
+    false)
 )
